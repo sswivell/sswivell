@@ -11,5 +11,5 @@
 </p>
 
 <p align="center">
-  <em>s.swivel on discord</em>
+  <em>@emptyworth on discord</em>
 </p>
