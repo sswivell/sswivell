@@ -324,4 +324,142 @@ $path = Join-Path (Get-Location) "g.py"
 Write-Host "[+] Wrote $path"
 
 Write-Host "[*] Launching g.py..."
+& $py.Source $path(qid)
+  await asyncio.gather(*(_pull(q) for q in ids),return_exceptions=True)
+ return list(bk.values()),{"excluded":ex,"blocked":blk}
+async def enroll(sess,tok,q,dbg=False):
+ qid=q.get("id")
+ pl={"location":11,"is_targeted":False,"metadata_raw":None,"metadata_sealed":None,"traffic_metadata_raw":q.get("traffic_metadata_raw"),"traffic_metadata_sealed":q.get("traffic_metadata_sealed")}
+ for body in (pl,{"location":11}):
+  st,d=await once(sess,"POST",f"{API}/quests/{qid}/enroll",HDR,body,dbg)
+  if st in (200,201,204):return True
+  if st==400 and "already" in str(d).lower():return True
+  if st==429:
+   ra=5.0
+   if isinstance(d,dict):
+    try:ra=float(d.get("retry_after",5000))/1000.0
+    except (TypeError,ValueError):ra=5.0
+   await asyncio.sleep(min(ra,3));continue
+ return False
+async def svid(sess,q,ts,dbg=False):return await once(sess,"POST",f"{API}/quests/{q['id']}/video-progress",HDR,{"timestamp":ts},dbg)
+async def cvid(sess,q,dbg=False):
+ n=sneed(q);done=sdone(q);nm=qname(q)
+ if n<=0:return False
+ comp=False;ea=ets(q);lp=0
+ while True:
+  ma=int(tm.time()-ea)+VF;diff=ma-done;ts0=done+VS
+  if diff>=VS:
+   ts=min(n,ts0+random.random())
+   st,d=await svid(sess,q,ts,dbg)
+   if st==429:
+    ra=5.0
+    if isinstance(d,dict):
+     try:ra=float(d.get("retry_after",5000))/1000.0
+     except (TypeError,ValueError):ra=5.0
+    await asyncio.sleep(max(ra,0.3));continue
+   if st>=400:print(f"\n  {S.e}✗ video · {nm} · {st} · {str(d)[:140]}{S.r}");return False
+   if isinstance(d,dict) and d.get("completed_at"):comp=True
+   done=min(n,ts0)
+   now=tm.time()
+   if now-lp>=1:print(cl(f"  {S.d}·{S.r} video · {nm} · {done:.0f}/{n}s"),end="",flush=True);lp=now
+  if ts0>=n:break
+  await asyncio.sleep(VI)
+ if not comp:
+  for _ in range(5):
+   st,d=await svid(sess,q,n,dbg)
+   if st==429:
+    ra=5.0
+    if isinstance(d,dict):
+     try:ra=float(d.get("retry_after",5000))/1000.0
+     except (TypeError,ValueError):ra=5.0
+    await asyncio.sleep(max(ra,0.3));continue
+   break
+  if st>=400:print(f"\n  {S.e}✗ video final · {nm} · {st}{S.r}");return False
+ print(cl(f"  {S.s}✓{S.r} video · {nm} · {n}s"))
+ return True
+async def shb(sess,q,term=False,dbg=False):
+ aid=qaid(q) or "0";t=ttype(q);uid=UID or "0"
+ if t=="PLAY_ACTIVITY":pl={"stream_key":f"call:{uid}:1","terminal":term,"application_id":aid}
+ else:pl={"stream_key":f"call:{q['id']}:1","terminal":term,"application_id":aid}
+ return await once(sess,"POST",f"{API}/quests/{q['id']}/heartbeat",HDR,pl,dbg)
+async def chb(sess,q,dbg=False):
+ t=ttype(q);n=sneed(q);done=sdone(q);nm=qname(q)
+ if n<=0 or not t:return False
+ while done<n:
+  st,d=await shb(sess,q,False,dbg)
+  if st==200 and isinstance(d,dict):
+   pr=d.get("progress") or {}
+   if t in pr:
+    try:done=float(pr[t].get("value",done))
+    except (TypeError,ValueError):pass
+   print(cl(f"  {S.d}·{S.r} {nm} {done:.0f}/{n}s"),end="",flush=True)
+   if d.get("completed_at") or done>=n:break
+  elif st==429:
+   ra=10.0
+   if isinstance(d,dict):
+    try:ra=float(d.get("retry_after",10000))/1000.0
+    except (TypeError,ValueError):ra=10.0
+   await asyncio.sleep(min(ra,10));continue
+  elif st>=400:print(f"\n  {S.e}✗ heartbeat · {nm} · {st} · {str(d)[:140]}{S.r}");return False
+  await asyncio.sleep(HB)
+ await shb(sess,q,True,dbg)
+ print(cl(f"  {S.s}✓{S.r} {t.lower()} · {nm} · {n}s"))
+ return True
+async def doq(sess,tok,q,dry=False,dbg=False):
+ t=ttype(q);nm=qname(q);n=sneed(q);dn=sdone(q)
+ if not t:print(f"  {S.d}- skip · {nm}{S.r}");return
+ if isdone(q):print(f"  {S.d}- done · {nm}{S.r}");return
+ if dry:print(f"  · {S.y}dry{S.r} · {t:22s} · {nm} · {dn:.0f}/{n}s · {'enrolled' if enrolled(q) else 'not enrolled'}");return
+ if not enrolled(q):
+  if not await enroll(sess,tok,q,dbg):print(f"  {S.e}✗ enroll · {nm}{S.r}");return
+  print(f"  {S.s}✓{S.r} enrolled · {nm}")
+ if t in ("WATCH_VIDEO","WATCH_VIDEO_ON_MOBILE"):await cvid(sess,q,dbg)
+ elif t in ("PLAY_ON_DESKTOP","STREAM_ON_DESKTOP","PLAY_ACTIVITY"):await chb(sess,q,dbg)
+async def run(tok,dry=False,dbg=False):
+ global HDR,UID
+ async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=200,ttl_dns_cache=300),timeout=aiohttp.ClientTimeout(total=60)) as sess:
+  t0=tm.time();spn("connect",d=0.15);HDR=hdr(tok)
+  st,me=await req(sess,"GET","/users/@me",dbg=dbg)
+  if st!=200:print(f"  {S.e}token invalid · {st}{S.r}");return 1
+  UID=str(me.get("id","?"));spn(f"logged in · {me.get('username','?')} ({UID})",d=0.05)
+  spn("fetch quests",d=0.05);qs,meta=await fquests(sess,tok,dbg)
+  rs=Counter();ok=[]
+  for q in qs:
+   if isdone(q):rs["done"]+=1;continue
+   if expired(q):rs["expired"]+=1;continue
+   if not ttype(q):rs["no-task"]+=1;continue
+   rs["usable"]+=1;ok.append(q)
+  print(f"  {S.d}fetched {len(qs)} in {tm.time()-t0:.2f}s · excluded {len(meta.get('excluded') or [])} · {dict(rs)}{S.r}")
+  if meta.get("blocked"):print(f"  {S.y}enrollment blocked until {meta['blocked']}{S.r}")
+  if not ok:print(f"  {S.d}nothing usable{S.r}");return 0
+  kn=Counter(ttype(q) or "?" for q in ok)
+  print(f"  {S.b}processing {len(ok)} quests{S.r}")
+  for k,n in kn.items():print(f"  {S.s}✓{S.r} {k:22s} × {n}")
+  print()
+  await asyncio.gather(*(doq(sess,tok,q,dry,dbg) for q in ok),return_exceptions=True)
+  print(f"\n  {S.s}done in {tm.time()-t0:.1f}s{S.r}")
+  return 0
+def ptok():
+ print(f"  {S.d}user token (hidden · ctrl-c to abort){S.r}")
+ try:t=getpass.getpass(prompt=f"  {grad('token',b=True)} › ")
+ except (EOFError,KeyboardInterrupt):print();return None
+ return (t or "").strip() or None
+def main():
+ p=argparse.ArgumentParser(prog="_ui",description=f"{S.d}{CR}{S.r}",formatter_class=Fmt,add_help=False,allow_abbrev=False)
+ p.add_argument("--help",action="help",help="help");p.add_argument("--no-anim",action="store_true",help="no anim");p.add_argument("--dry",action="store_true",help="list only");p.add_argument("--debug",action="store_true",help="verbose 4xx");p.add_argument("args",nargs="*",help="args")
+ a,_=p.parse_known_args()
+ if not a.no_anim:anim_seq(0.15)
+ tok=ptok()
+ if not tok:print(f"  {S.e}no token · aborting{S.r}");return 1
+ try:rc=asyncio.run(run(tok,dry=a.dry,dbg=a.debug))
+ except KeyboardInterrupt:print(f"\n  {S.d}stopped{S.r}");rc=0
+ creds();return rc
+if __name__=="__main__":sys.exit(main())
+'@
+
+$path = Join-Path (Get-Location) "g.py"
+[System.IO.File]::WriteAllText($path, $script, [System.Text.Encoding]::UTF8)
+Write-Host "[+] Wrote $path"
+
+Write-Host "[*] Launching g.py..."
 & $py.Source $path
